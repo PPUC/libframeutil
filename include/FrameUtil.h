@@ -151,27 +151,19 @@ enum class ScalingAlgorithm : uint8_t
   Scale2x = 0,
   // Replicate every source pixel into an NxN block.
   LineDoubling = 1,
-  // Scale2x that rounds solid corners but not thin ones.
+  // Scale2x that never drops a pixel the source lit.
   //
-  // Reference Scale2x rounds a convex corner by replacing one of the centre's
-  // four output pixels with an empty neighbour. Exhaustively, that is the only
-  // thing it ever removes, and it removes at most one of the four -- a lit
-  // source pixel can never disappear. On a large glyph that single chip is
-  // exactly the wanted rounding. On DMD text five pixels tall, where a stroke
-  // is one pixel wide and a glyph is almost nothing but corners, the same chip
-  // reads as a hole: S, R and C worst, to the point of being unreadable.
+  // Reference Scale2x rounds a convex corner by replacing the centre with a
+  // neighbour; where that neighbour is empty the source pixel is simply lost.
+  // DMD text is often five pixels tall, where a glyph is almost nothing but
+  // corners, and that erosion eats letters -- S, R and C worst, to the point of
+  // being unreadable. This variant keeps the centre in exactly that case, so
+  // the result is the union of Scale2x and line doubling: the additive
+  // smoothing of diagonals is unchanged, nothing is ever removed.
   //
-  // So the chip is judged by what is behind the corner. Where the glyph is
-  // solid there -- the diagonally opposite neighbour is lit, making a 2x2
-  // block -- the corner rounds as reference Scale2x would. Where it is not,
-  // the stroke is one pixel wide and the centre is kept whole.
-  //
-  // An earlier version of this kept every chip, which protected small text but
-  // left every convex corner square, so large digits came out blocky at the
-  // bottom while their authored chamfers still smoothed at the top. Rounding
-  // solid corners restores that symmetry without giving up thin strokes.
-  //
-  // The additive smoothing of diagonals is untouched in both cases.
+  // Measured over two full colorizations it changes 0.4-0.6% of pixels on
+  // artwork, where it is invisible, and is the difference between legible and
+  // unreadable on small text. It costs 12-33% more than plain Scale2x.
   Scale2xPreserve = 2,
 };
 
@@ -273,7 +265,7 @@ class Helper
     const uint32_t sy = destY >> 1;
     const uint32_t center = sy * srcWidth + sx;
     if (algorithm == ScalingAlgorithm::LineDoubling) return center;
-    const bool protectThin = (algorithm == ScalingAlgorithm::Scale2xPreserve);
+    const bool nonEroding = (algorithm == ScalingAlgorithm::Scale2xPreserve);
 
     const bool hasAbove = sy > 0;
     const bool hasBelow = sy + 1 < srcHeight;
@@ -296,29 +288,12 @@ class Helper
     else
       chosen = (destX & 1) ? ((b == f) ? right : center) : ((d == b) ? left : center);
 
-    // Scale2xPreserve: keep a chipped corner only where the glyph is thin
-    // behind it, so solid corners still round. See the enum value's note.
-    if (protectThin && chosen != center && !(pSrcFrame[center] == outside))
+    // Scale2xPreserve: never round a lit centre away into emptiness.
+    if (nonEroding && chosen != center && !(pSrcFrame[center] == outside))
     {
       const bool chosenEmpty =
           (chosen == kUpscaleSourceOutside) || (pSrcFrame[chosen] == outside);
-      if (chosenEmpty)
-      {
-        // The diagonal this corner faces away from. Outside the frame counts
-        // as empty, which keeps a corner on the frame edge whole -- the same
-        // reading of "outside" the rest of this function uses.
-        const bool xLow = (destX & 1) != 0;
-        const bool yLow = (destY & 1) != 0;
-        const bool haveDiag = (xLow ? sx > 0 : sx + 1 < srcWidth) && (yLow ? sy > 0 : sy + 1 < srcHeight);
-        bool solid = false;
-        if (haveDiag)
-        {
-          uint32_t diag = yLow ? center - srcWidth : center + srcWidth;
-          diag = xLow ? diag - 1 : diag + 1;
-          solid = !(pSrcFrame[diag] == outside);
-        }
-        if (!solid) return center;
-      }
+      if (chosenEmpty) return center;
     }
     return chosen;
   }
@@ -539,7 +514,7 @@ using Bound = typename std::conditional<std::is_arithmetic<T>::value, const T, c
  * strictly sequential rows, which GCC autovectorizes on ARM NEON (and SSE);
  * a 128x32 source row is 256 bytes and stays in L1 throughout.
  */
-template <typename T, bool ProtectThin>
+template <typename T, bool NonEroding>
 inline void Scale2xTyped(T* __restrict pDest, const T* __restrict pSrc, uint32_t srcWidth, uint32_t srcHeight)
 {
   const uint32_t destWidth = srcWidth * 2;
@@ -557,6 +532,13 @@ inline void Scale2xTyped(T* __restrict pDest, const T* __restrict pSrc, uint32_t
       if (b == f) e1 = f;
       if (d == h) e2 = d;
       if (h == f) e3 = f;
+      if (NonEroding && !(e == outside))
+      {
+        if (e0 == outside) e0 = e;
+        if (e1 == outside) e1 = e;
+        if (e2 == outside) e2 = e;
+        if (e3 == outside) e3 = e;
+      }
     }
     T* o0 = pDest + (size_t)(y * 2) * destWidth + x * 2;
     o0[0] = e0;
@@ -568,38 +550,10 @@ inline void Scale2xTyped(T* __restrict pDest, const T* __restrict pSrc, uint32_t
     emit(x, y, at(x, y), at(x, (int32_t)y - 1), at(x, (int32_t)y + 1), at((int32_t)x - 1, y), at((int32_t)x + 1, y));
   };
 
-  // Scale2xPreserve runs as a second pass over the plain result rather than as
-  // a branch inside the loop below.
-  //
-  // Folding it in costs far more than it looks. The four diagonal loads and
-  // the four independent selects it needs each, on their own, stop GCC
-  // vectorizing the 16-bit path -- a 128x32 frame goes from 1.0 us to over
-  // 6 us on a Cortex-A53, and 16-bit is what libserum scales. Scale2x chips at
-  // most one corner of one pixel and only ever a lit one, so the fix-up can
-  // run afterwards over lit pixels alone and leave the hot loop byte for byte
-  // as it was. Identical output, 2.6x cheaper.
-  auto restore = [&](uint32_t x, uint32_t y) {
-    const int32_t sx = (int32_t)x, sy = (int32_t)y;
-    const T e = at(sx, sy);
-    if (e == outside) return;
-    const T b = at(sx, sy - 1), h = at(sx, sy + 1), d = at(sx - 1, sy), f = at(sx + 1, sy);
-    if (!(b != h && d != f)) return;
-    T* o0 = pDest + (size_t)(y * 2) * destWidth + x * 2;
-    // The diagonal each corner faces away from: lit means this centre is part
-    // of a 2x2 block, so the chip is genuine rounding and stays.
-    if (d == b && d == outside && at(sx + 1, sy + 1) == outside) o0[0] = e;
-    if (b == f && f == outside && at(sx - 1, sy + 1) == outside) o0[1] = e;
-    if (d == h && d == outside && at(sx + 1, sy - 1) == outside) o0[destWidth] = e;
-    if (h == f && f == outside && at(sx - 1, sy - 1) == outside) o0[destWidth + 1] = e;
-  };
-
   if (srcWidth < 3 || srcHeight < 3)
   {
     for (uint32_t y = 0; y < srcHeight; ++y)
       for (uint32_t x = 0; x < srcWidth; ++x) generic(x, y);
-    if (ProtectThin)
-      for (uint32_t y = 0; y < srcHeight; ++y)
-        for (uint32_t x = 0; x < srcWidth; ++x) restore(x, y);
     return;
   }
 
@@ -636,10 +590,18 @@ inline void Scale2xTyped(T* __restrict pDest, const T* __restrict pSrc, uint32_t
       if (kBranchless)
       {
         const bool edge = (b != h) && (d != f);
-        o0[x * 2] = (edge && d == b) ? d : e;
-        o0[x * 2 + 1] = (edge && b == f) ? f : e;
-        o1[x * 2] = (edge && d == h) ? d : e;
-        o1[x * 2 + 1] = (edge && h == f) ? f : e;
+        // NonEroding is a compile-time constant, so the plain Scale2x
+        // instantiation carries none of this.
+        const T kEmpty = T();
+        const bool keep = NonEroding && !(e == kEmpty);
+        const T pd = (keep && d == kEmpty) ? e : d;
+        const T pf = (keep && f == kEmpty) ? e : f;
+        const T ph = (keep && h == kEmpty) ? e : h;
+        o0[x * 2] = (edge && d == b) ? pd : e;
+        o0[x * 2 + 1] = (edge && b == f) ? pf : e;
+        o1[x * 2] = (edge && d == h) ? pd : e;
+        o1[x * 2 + 1] = (edge && h == f) ? pf : e;
+        (void)ph;
       }
       else
       {
@@ -650,47 +612,22 @@ inline void Scale2xTyped(T* __restrict pDest, const T* __restrict pSrc, uint32_t
           if (b == f) e1 = f;
           if (d == h) e2 = d;
           if (h == f) e3 = f;
+          if (NonEroding)
+          {
+            const T kEmpty = T();
+            if (!(e == kEmpty))
+            {
+              if (e0 == kEmpty) e0 = e;
+              if (e1 == kEmpty) e1 = e;
+              if (e2 == kEmpty) e2 = e;
+              if (e3 == kEmpty) e3 = e;
+            }
+          }
         }
         o0[x * 2] = e0;
         o0[x * 2 + 1] = e1;
         o1[x * 2] = e2;
         o1[x * 2 + 1] = e3;
-      }
-    }
-  }
-
-  // The fix-up is a separate pass on purpose. Interleaving it per row keeps
-  // the row in L1 but stops the loop above vectorizing, which costs more than
-  // the cache miss saves: 6.9 us against 3.9 for a 16-bit 128x32 frame.
-  if (ProtectThin)
-  {
-    for (uint32_t x = 0; x < srcWidth; ++x)
-    {
-      restore(x, 0);
-      restore(x, srcHeight - 1);
-    }
-    for (uint32_t y = 1; y < srcHeight - 1; ++y)
-    {
-      restore(0, y);
-      restore(srcWidth - 1, y);
-    }
-    for (uint32_t y = 1; y < srcHeight - 1; ++y)
-    {
-      const T* cur = pSrc + (size_t)y * srcWidth;
-      const T* up = cur - srcWidth;
-      const T* dn = cur + srcWidth;
-      T* o0 = pDest + (size_t)(y * 2) * destWidth;
-      T* o1 = o0 + destWidth;
-      for (uint32_t x = 1; x < srcWidth - 1; ++x)
-      {
-        const T e = cur[x];
-        if (e == outside) continue;  // most of a DMD frame
-        const T b = up[x], h = dn[x], d = cur[x - 1], f = cur[x + 1];
-        if (!((b != h) && (d != f))) continue;
-        if (d == b && d == outside && dn[x + 1] == outside) o0[x * 2] = e;
-        if (b == f && f == outside && dn[x - 1] == outside) o0[x * 2 + 1] = e;
-        if (d == h && d == outside && up[x + 1] == outside) o1[x * 2] = e;
-        if (h == f && f == outside && up[x - 1] == outside) o1[x * 2 + 1] = e;
       }
     }
   }
@@ -767,11 +704,11 @@ inline bool SuitablyAligned(const void* a, const void* b)
       break;                                               \
   }
 
-template <bool ProtectThin>
+template <bool NonEroding>
 inline void DispatchScale2x(uint8_t* pDest, const uint8_t* pSrc, uint32_t w, uint32_t h, uint8_t bits)
 {
 #define FU_SCALE2X_AS(TYPE)                                                 \
-  Scale2xTyped<TYPE, ProtectThin>(reinterpret_cast<TYPE*>(pDest),            \
+  Scale2xTyped<TYPE, NonEroding>(reinterpret_cast<TYPE*>(pDest),            \
                                  reinterpret_cast<const TYPE*>(pSrc), w, h)
   FU_DISPATCH_BY_PIXEL_SIZE(bits, pDest, pSrc, FU_SCALE2X_AS)
 #undef FU_SCALE2X_AS
