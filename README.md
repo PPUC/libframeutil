@@ -88,3 +88,18 @@ one of these choices is a pure performance trade and must not change output.
 libserum stores the algorithm per colorization and reports it through
 `Serum_GetScalingAlgorithm()`. Consumers that scale libserum's output further
 should adopt that value, so that in-frame scaling and display scaling agree.
+
+## Origin and license
+
+libframeutil is licensed under the GPLv3 (`LICENSE`).
+
+- `Split`, `SplitIntoRgbPlanes` and `MapAdafruitIndex` were converted from
+  [LibDmd's FrameUtil.cs](https://github.com/freezy/dmd-extensions/blob/master/LibDmd/Common/FrameUtil.cs)
+  (DMD Extensions).
+- The centring, `ConvertToRgb24` and the first scalers came from
+  [libzedmd](https://github.com/PPUC/libzedmd). The scalers have since been
+  rewritten; Scale2x is Andrea Mazzoleni's algorithm.
+- The bit plane and checksum helpers that came from LibDmd for libvni (`Join`,
+  `NewPlane`, `ClearPlane`, `OrPlane`, `CombinePlaneWithMask`, `ReverseByte`,
+  `Checksum`, `ChecksumWithMask`) were removed in 0.3.0; libvni keeps its own
+  copy.
