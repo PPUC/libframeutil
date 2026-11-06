@@ -95,7 +95,10 @@ libframeutil is licensed under the GPLv3 (`LICENSE`).
 
 - `Split`, `SplitIntoRgbPlanes` and `MapAdafruitIndex` were converted from
   [LibDmd's FrameUtil.cs](https://github.com/freezy/dmd-extensions/blob/master/LibDmd/Common/FrameUtil.cs)
-  (DMD Extensions).
+  (DMD Extensions, GPLv2). Their author, freezy, allows the use of the code he
+  wrote in dmd-extensions in GPL-licensed projects
+  ([dmd-extensions#580](https://github.com/freezy/dmd-extensions/issues/580)),
+  so libframeutil keeps them under its GPLv3.
 - The centring, `ConvertToRgb24` and the first scalers came from
   [libzedmd](https://github.com/PPUC/libzedmd). The scalers have since been
   rewritten; Scale2x is Andrea Mazzoleni's algorithm.

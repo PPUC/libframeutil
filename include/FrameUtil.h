@@ -1,6 +1,8 @@
 /*
  * Split, SplitIntoRgbPlanes and MapAdafruitIndex were derived from DMDExt:
  * https://github.com/freezy/dmd-extensions/blob/master/LibDmd/Common/FrameUtil.cs
+ * Their author, freezy, allows the use of the code he wrote in dmd-extensions in
+ * GPL-licensed projects: https://github.com/freezy/dmd-extensions/issues/580
  *
  * Some were extracted from libzedmd:
  * https://github.com/PPUC/libzedmd
